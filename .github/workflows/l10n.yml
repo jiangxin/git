@@ -1,6 +1,14 @@
 name: git-l10n
 
+# Fork PRs need a writable token for comments. Only the comment job gets
+# that permission. The check job reads Git objects without running PR code.
+# GitHub's default event policy can block pull_request_target in public repos.
+# Configure the applicable Actions event policy to allow pull_request_target
+# so both the localization check and the report comment can run on PRs.
+# https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target
 on: [push, pull_request_target]
+
+permissions: {}
 
 defaults:
   run:
@@ -13,13 +21,14 @@ concurrency:
 
 jobs:
   git-po-helper:
+    name: Check localization commits
     if: >-
       endsWith(github.repository, '/git-po') ||
       contains(github.head_ref, 'l10n') ||
       contains(github.ref, 'l10n')
     runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write
+    outputs:
+      report-artifact-id: ${{ steps.upload-report.outputs.artifact-id }}
     steps:
       - name: Setup base and head objects
         id: setup-tips
@@ -134,13 +143,37 @@ jobs:
           	echo 'report=true' >>"$GITHUB_OUTPUT"
           fi
           exit "$exit_code"
-      - name: Create PR comment for this check attempt
-        uses: mshick/add-pr-comment@v3
+      - name: Upload PR check report
+        id: upload-report
+        uses: actions/upload-artifact@v7
         if: >-
           !cancelled() &&
           github.event_name == 'pull_request_target' &&
           steps.check-commits.outputs.report == 'true'
         with:
+          name: l10n-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/l10n-comment.md
+          if-no-files-found: error
+
+  comment:
+    name: Post localization report
+    needs: git-po-helper
+    if: >-
+      !cancelled() &&
+      github.event_name == 'pull_request_target' &&
+      needs.git-po-helper.outputs.report-artifact-id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write # Publish the report on the pull request.
+    steps:
+      - name: Download PR check report
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.git-po-helper.outputs.report-artifact-id }}
+          path: ${{ runner.temp }}/l10n-report
+      - name: Create PR comment for this check attempt
+        uses: mshick/add-pr-comment@v3
+        with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           message-id: l10n-${{ github.run_id }}-${{ github.run_attempt }}
-          message-path: ${{ runner.temp }}/l10n-comment.md
+          message-path: ${{ runner.temp }}/l10n-report/l10n-comment.md
