@@ -20,7 +20,7 @@ permissions: {}
 
 defaults:
   run:
-    shell: bash
+    shell: sh
 
 # A job-level condition alone cannot prevent workflow cancellation.
 # Isolate unrelated labels before GitHub evaluates the jobs.
@@ -47,8 +47,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
+      exit-code: ${{ steps.check-commits.outputs.exit-code }}
+      # Re-running only the comment job increments github.run_attempt
+      # but reuses the existing report. Link to the attempt that produced it.
+      attempt: ${{ github.run_attempt }}
       report-artifact-id: ${{ steps.upload-report.outputs.artifact-id }}
-      report-artifact-name: ${{ steps.check-commits.outputs.report-artifact-name }}
+      report-artifact-url: ${{ steps.upload-report.outputs.artifact-url }}
     steps:
       - name: Setup base and head objects
         id: setup-tips
@@ -173,7 +177,9 @@ jobs:
               "$releases/latest")
             tag=${release_url#"$releases/tag/"}
           fi
-          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # Reject embedded newlines even if one line is a valid tag.
+          if ! printf '%s' "$tag" | tr '\n' ' ' |
+               grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
           then
             echo 'Expected a git-po-helper release tag (vMAJOR.MINOR.PATCH)' >&2
             exit 1
@@ -201,56 +207,38 @@ jobs:
           # For a tag push, peel an annotated tag to its commit.
           head_oid=$(git rev-parse --verify "$HEAD_TIP^{commit}")
 
-          exit_code=0
-          git-po-helper check-commits \
-            --github-action-event="$GITHUB_EVENT_NAME" -- \
-            "$BASE..$head_oid" \
-            >git-po-helper.out 2>&1 || exit_code=$?
-          cat git-po-helper.out
+          reports="$RUNNER_TEMP/l10n-report"
+          mkdir -p "$reports"
+          full="$reports/git-po-helper.txt"
+          preview="$reports/preview.md"
+          set --
           if test "$GITHUB_EVENT_NAME" != push
           then
-            if test "$exit_code" -ne 0
-            then
-              result='❌ L10n check failed'
-              details='View errors and warnings'
-            elif grep -q WARNING git-po-helper.out
-            then
-              result='⚠️ L10n check passed with warnings'
-              details='View warnings'
-            else
-              result='✅ L10n check passed'
-              details=
-            fi
-
-            {
-              printf '**%s**\n\n' "$result"
-              printf 'Commit \140%.12s\140 · ' "$head_oid"
-              printf '[Workflow #%s · Attempt %s](%s/%s/actions/runs/%s/attempts/%s)\n' \
-                "$GITHUB_RUN_NUMBER" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SERVER_URL" \
-                "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
-              if test -n "$details"
-              then
-                printf '\n<details>\n<summary>%s</summary>\n\n' "$details"
-                # Strip ANSI colors and render diagnostics as a Markdown code block.
-                perl -pe 's/\e\[[0-9;]*m//g; s/\r//g; s/^/    /' git-po-helper.out
-                printf '\n\n</details>\n'
-              fi
-            } >"$RUNNER_TEMP/l10n-comment.md"
-            printf 'report-artifact-name=l10n-report-%s-%s\n' \
-              "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >>"$GITHUB_OUTPUT"
+            set -- "--markdown-preview=$preview"
           fi
+
+          exit_code=0
+          git-po-helper check-commits "$@" \
+            --github-action-event="$GITHUB_EVENT_NAME" -- \
+            "$BASE..$head_oid" >"$full" 2>&1 || exit_code=$?
+          # Do not interpret catalog contents as runner commands.
+          token=$(uuidgen)
+          printf '::stop-commands::%s\n' "$token"
+          cat "$full"
+          printf '\n::%s::\n' "$token"
+          printf 'exit-code=%s\n' "$exit_code" >>"$GITHUB_OUTPUT"
           exit "$exit_code"
       - name: Upload PR check report
         id: upload-report
         uses: actions/upload-artifact@v7
-        # !cancelled() overrides the implicit success() so failed checks
-        # can still upload their reports.
+        # Upload reports even when the check failed.
         if: >-
           !cancelled() &&
-          steps.check-commits.outputs.report-artifact-name != ''
+          github.event_name != 'push' &&
+          steps.check-commits.outputs.exit-code != ''
         with:
-          name: ${{ steps.check-commits.outputs.report-artifact-name }}
-          path: ${{ runner.temp }}/l10n-comment.md
+          name: l10n-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/l10n-report/
           if-no-files-found: error
 
   comment:
@@ -279,26 +267,70 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          REPORT_ARTIFACT_NAME: ${{ needs.git-po-helper.outputs.report-artifact-name }}
+          HEAD_OID: ${{ github.event.pull_request.head.sha }}
+          CHECK_ATTEMPT: ${{ needs.git-po-helper.outputs.attempt }}
+          EXIT_CODE: ${{ needs.git-po-helper.outputs.exit-code }}
+          REPORT_ARTIFACT_URL: ${{ needs.git-po-helper.outputs.report-artifact-url }}
         run: |
-          report="$RUNNER_TEMP/l10n-report/l10n-comment.md"
-          # GitHub limits PR comments to 65,536 characters.
+          reports="$RUNNER_TEMP/l10n-report"
+          full="$reports/git-po-helper.txt"
+          preview="$reports/preview.md"
+          report="$RUNNER_TEMP/l10n-comment.md"
+          footer="[Download full report (ZIP)]($REPORT_ARTIFACT_URL) · Extract \`${full##*/}\`"
+
+          # Use the preview only if its final result matches the exit code.
+          status=
+          if test -s "$preview"
+          then
+            status=$(tail -n 1 "$preview")
+            case "$EXIT_CODE:$status" in
+            '0:✅ Result: PASSED'|'0:✅ Result: PASSED WITH WARNINGS'|\
+            '1:❌ Result: FAILED'|'2:❌ Result: INCOMPLETE')
+              ;;
+            *)
+              status=
+              ;;
+            esac
+          fi
+          if test "$EXIT_CODE" -ne 0
+          then
+            result='❌ L10n check failed'
+            details='View errors and warnings'
+          elif test "$status" = '✅ Result: PASSED WITH WARNINGS' ||
+               { test -z "$status" &&
+                 grep -Eq '^(WARNING:|    WARNING[[:space:]]|⚠️ (\*\*WARNING|WARNING:))' "$full"; }
+          then
+            result='⚠️ L10n check passed with warnings'
+            details='View warnings'
+          else
+            result='✅ L10n check passed'
+            details='View report'
+          fi
+
+          {
+            printf '**%s**\n\n' "$result"
+            printf 'Commit \140%.12s\140 · ' "$HEAD_OID"
+            printf '[Workflow #%s · Attempt %s](%s/%s/actions/runs/%s/attempts/%s)\n' \
+              "$GITHUB_RUN_NUMBER" "$CHECK_ATTEMPT" "$GITHUB_SERVER_URL" \
+              "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$CHECK_ATTEMPT"
+            printf '\n<details>\n<summary>%s</summary>\n\n' "$details"
+            if test -n "$status"
+            then
+              cat "$preview"
+            else
+              perl -pe 's/\e\[[0-9;]*m//g; s/\r//g; s/^/    /' "$full"
+            fi
+            printf '\n\n</details>\n'
+            printf '\n%s\n' "$footer"
+          } >"$report"
+          # Keep the trusted header and download link if the comment is too long.
           if test "$(LC_ALL=C.UTF-8 wc -m <"$report")" -gt 65536
           then
-            preview="$RUNNER_TEMP/l10n-comment-preview.md"
             {
-              # Read characters rather than bytes to keep UTF-8 intact.
-              perl -e '
-                open my $report, "<:encoding(UTF-8)", $ARGV[0] or die "$ARGV[0]: $!";
-                binmode STDOUT, ":encoding(UTF-8)" or die "stdout: $!";
-                defined read($report, my $preview, 60_000) or die "$ARGV[0]: $!";
-                print $preview;
-              ' "$report"
-              printf '\n\n</details>\n\n'
-              printf 'Diagnostics truncated. The full report is in the \140%s\140 artifact on the workflow run.\n' \
-                "$REPORT_ARTIFACT_NAME"
-            } >"$preview"
-            report="$preview"
+              head -n 3 "$report"
+              printf '\n%s\n' "$footer"
+            } >"$RUNNER_TEMP/l10n-short.md"
+            report="$RUNNER_TEMP/l10n-short.md"
           fi
           gh pr comment "$PR_NUMBER" --body-file "$report"
 
